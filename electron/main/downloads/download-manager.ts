@@ -18,8 +18,18 @@ import type { LibraryDatabase } from "../database";
 import { findGameLauncher, type Launcher } from "../launcher";
 import { applyModArchive } from "./mod-installer";
 import { restoreOriginalInstallation } from "./restore-original";
+import { installUpdate, recoverInstalledUpdate } from "./installed-update";
+
+interface UpdateInstalledGameInput {
+  gameId: number;
+  url: string;
+  version?: string;
+  operatingSystem?: string;
+}
 
 interface Transfer {
+  update?: boolean;
+  cancelled?: boolean;
   controller?: AbortController;
   browser?: BrowserWindow;
   item?: DownloadItem;
@@ -155,6 +165,32 @@ function preferredModUrl(mod: GameMod): string | undefined {
   return Object.values(mod.download_links)[0];
 }
 
+function selectGameDownload(game: Game, input: { url: string; version?: string; operatingSystem?: string }): { game: Game; expectedBytes: number | null } {
+  if (input.version !== undefined || input.operatingSystem !== undefined || (game.versionDetails?.length ?? 0) > 0) {
+    const version = game.versionDetails?.find((entry) => entry.version === input.version);
+    const artifacts = version && input.operatingSystem !== undefined
+      ? Object.entries(version.downloadLinks).find(([os]) => os === input.operatingSystem)?.[1]
+      : undefined;
+    const artifact = artifacts?.find((entry) => entry.download_url === input.url);
+    if (!artifact) throw new Error("Download URL is not listed for the selected version and operating system.");
+    return { game: { ...game, mods: version!.mods }, expectedBytes: artifact.size_bytes ?? null };
+  }
+  if (!Object.values(game.downloadLinks).includes(input.url)) throw new Error("Download URL is not listed for this game.");
+  return { game, expectedBytes: null };
+}
+
+function modsForRecord(game: Game, record: GameDownloadRecord & { installedVersion?: string | null }): GameMod[] | undefined {
+  return record.installedVersion == null
+    ? game.mods
+    : game.versionDetails?.find((entry) => entry.version === record.installedVersion)?.mods;
+}
+
+function gameForRecord(game: Game, record: GameDownloadRecord & { installedVersion?: string | null }): Game {
+  const mods = modsForRecord(game, record);
+  if (!mods) throw new Error("The installed version's details are unavailable.");
+  return { ...game, mods };
+}
+
 function isDirectFileMod(mod: GameMod): boolean {
   return mod.asset_type === "file";
 }
@@ -236,6 +272,7 @@ export class DownloadManager {
   private readonly listeners = new Set<(update: DownloadUpdate) => void>();
   private readonly modJobs = new Map<string, ModJob>();
   private readonly completedGames = new Map<number, DownloadQueueItem>();
+  private readonly expectedBytes = new Map<number, number | null>();
   private activeModId: string | undefined;
 
   constructor(
@@ -284,6 +321,7 @@ export class DownloadManager {
 
   removeGameQueueHistory(gameId: number): void {
     this.completedGames.delete(gameId);
+    this.expectedBytes.delete(gameId);
     for (const [id, job] of this.modJobs) {
       if (job.item.gameId === gameId) this.modJobs.delete(id);
     }
@@ -311,7 +349,9 @@ export class DownloadManager {
       status: queueStatus,
       bytesDownloaded: record.bytesDownloaded,
       totalBytes: record.totalBytes,
-      expectedBytes: record.expectedBytes ?? null,
+      expectedBytes: this.expectedBytes.has(record.gameId)
+        ? this.expectedBytes.get(record.gameId) ?? null
+        : (this.database.getGame(record.gameId)?.versionDetails?.length ? null : record.expectedBytes ?? null),
       error: record.error,
       phase: record.phase ?? null,
       detail: record.phaseDetail ?? null,
@@ -363,13 +403,155 @@ export class DownloadManager {
     for (const listener of this.listeners) listener({ ...item });
   }
 
-  async start(input: StartDownloadInput): Promise<void> {
-    const game = this.database.getGame(input.gameId);
-    if (!game) throw new Error("Game not found.");
-    const url = safeUrl(input.url);
-    if (!Object.values(game.downloadLinks).includes(input.url)) {
-      throw new Error("Download URL is not listed for this game.");
+  async recoverInstalledUpdates(): Promise<void> {
+    for (const gameId of this.database.listLocalGameIds()) {
+      const record = this.database.getDownload(gameId);
+      if (record?.status === "installed") await recoverInstalledUpdate(this.database, record);
     }
+  }
+
+  private validateInstalledUpdate(input: UpdateInstalledGameInput) {
+    const record = this.database.getDownload(input.gameId);
+    const game = this.database.getGame(input.gameId);
+    if (!record || record.status !== "installed" || !game) throw new Error("Game is not installed.");
+    if (!game.versions?.length || input.version !== game.versions[0]) {
+      throw new Error("Updates must use the latest available version.");
+    }
+    const url = safeUrl(input.url);
+    const { expectedBytes } = selectGameDownload(game, input);
+    if (this.isActive(input.gameId)) throw new Error("This game already has an active operation.");
+    if (this.launcher.runningIds().has(input.gameId)) throw new Error("Stop the game before updating it.");
+    return { record, url, expectedBytes };
+  }
+
+  startInstalledUpdate(input: UpdateInstalledGameInput): void {
+    this.validateInstalledUpdate(input);
+    void this.updateInstalledGame(input).catch(() => {});
+  }
+
+  async updateInstalledGame(input: UpdateInstalledGameInput): Promise<void> {
+    const { record, url, expectedBytes } = this.validateInstalledUpdate(input);
+    const transfer: Transfer = { update: true };
+    let finishTransfer!: () => void;
+    transfer.completion = new Promise<void>((resolve) => { finishTransfer = resolve; });
+    this.transfers.set(input.gameId, transfer);
+    const item = this.gameQueueItem(record, "downloading");
+    Object.assign(item, { isUpdate: true });
+    if (item.kind === "game") item.expectedBytes = expectedBytes;
+    item.bytesDownloaded = 0;
+    item.totalBytes = null;
+    item.error = null;
+    const publish = () => { this.completedGames.set(input.gameId, { ...item }); this.emitItem(item); };
+    publish();
+    const checkReady = () => {
+      if (transfer.cancelled) throw new Error("Update cancelled.");
+      if (this.launcher.runningIds().has(input.gameId)) throw new Error("Stop the game before updating it.");
+      const current = this.database.getDownload(input.gameId);
+      if (!current || current.status !== "installed" || current.installDir !== record.installDir || current.gameRoot !== record.gameRoot) {
+        throw new Error("The installation changed while preparing the update.");
+      }
+    };
+    try {
+      const backup = await installUpdate(this.database, record, url.href, async (archive) => {
+        checkReady();
+        if (isBrowserHost(url)) await this.downloadUpdateInBrowser(url, archive, transfer, (received, total) => {
+          item.bytesDownloaded = received; item.totalBytes = total; publish();
+        });
+        else await this.downloadUpdateDirect(resolveDirectUrl(url), archive, transfer, (received, total) => {
+          item.bytesDownloaded = received; item.totalBytes = total; publish();
+        });
+        checkReady();
+        item.status = "applying"; item.phase = "extracting"; publish();
+      }, checkReady, ({ percent, detail }) => {
+        item.extractionProgress = percent; item.phaseDetail = detail; item.detail = detail; publish();
+      }, input.version);
+      item.status = "completed"; item.phase = null; item.extractionProgress = null;
+      item.detail = `Previous installation saved at ${backup}`; item.phaseDetail = item.detail;
+      publish();
+    } catch (error) {
+      item.status = transfer.cancelled ? "cancelled" : "failed";
+      item.phase = null; item.extractionProgress = null; item.detail = null; item.phaseDetail = null;
+      item.error = error instanceof Error ? error.message : String(error); publish();
+      throw error;
+    } finally {
+      if (this.transfers.get(input.gameId) === transfer) this.transfers.delete(input.gameId);
+      finishTransfer();
+    }
+  }
+
+  private async downloadUpdateDirect(url: URL, archive: string, transfer: Transfer, progress: (received: number, total: number | null) => void): Promise<void> {
+    const controller = new AbortController();
+    transfer.controller = controller;
+    try {
+      let response: Response | undefined;
+      for (let redirects = 0; redirects <= 8; redirects++) {
+        response = await fetch(url, { signal: controller.signal, redirect: "manual" });
+        if (![301, 302, 303, 307, 308].includes(response.status)) break;
+        const location = response.headers.get("location");
+        if (!location) throw new Error("Download redirected without a destination.");
+        url = isSafeRedirectUrl(new URL(location, url).href);
+        await response.body?.cancel(); response = undefined;
+      }
+      if (!response) throw new Error("Too many download redirects.");
+      if (!response.ok || !response.body || response.status === 206) throw new Error(`Download request failed (HTTP ${response.status}).`);
+      const type = response.headers.get("content-type")?.toLowerCase() ?? "";
+      if (type.includes("text/html") || type.includes("application/json")) throw new Error("The URL returned a web page, not an archive file.");
+      const total = Number(response.headers.get("content-length")) || null;
+      const target = await open(archive, "wx");
+      const reader = response.body.getReader();
+      let received = 0;
+      try {
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          let offset = 0;
+          while (offset < chunk.value.byteLength) {
+            const written = await target.write(chunk.value, offset, chunk.value.byteLength - offset);
+            if (written.bytesWritten === 0) throw new Error("Could not write the update archive.");
+            offset += written.bytesWritten;
+          }
+          received += chunk.value.byteLength; progress(received, total);
+        }
+      } finally { await target.close(); reader.releaseLock(); }
+      if (total !== null && received !== total) throw new Error("Downloaded archive is incomplete.");
+      if (!await archiveHasSupportedSignature(archive)) throw new Error("Downloaded file is not a ZIP, 7z, or RAR archive.");
+    } finally { transfer.controller = undefined; }
+  }
+
+  private downloadUpdateInBrowser(url: URL, archive: string, transfer: Transfer, progress: (received: number, total: number | null) => void): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let started = false; let settled = false;
+      const browser = new BrowserWindow({ width: 1000, height: 720, title: "Complete download in browser", webPreferences: downloadBrowserPreferences() });
+      const browserSession = browser.webContents.session;
+      transfer.browser = browser;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true; transfer.item = undefined; transfer.browser = undefined;
+        browserSession.removeListener("will-download", handleDownload);
+        if (error) reject(error); else resolve();
+      };
+      const handleDownload = (_event: Electron.Event, item: DownloadItem) => {
+        if (started) { item.cancel(); return; }
+        try { safeUrl(item.getURL()); } catch (error) { item.cancel(); finish(error as Error); browser.close(); return; }
+        started = true; transfer.item = item; item.setSavePath(archive);
+        item.on("updated", () => progress(item.getReceivedBytes(), item.getTotalBytes() || null));
+        item.once("done", (_event, state) => {
+          if (state !== "completed") { finish(new Error(`Browser download ended with status: ${state}.`)); return; }
+          void archiveHasSupportedSignature(archive).then((valid) => finish(valid ? undefined : new Error("Downloaded file is not a ZIP, 7z, or RAR archive.")), (error: Error) => finish(error));
+        });
+        browser.close();
+      };
+      browserSession.on("will-download", handleDownload);
+      browser.once("closed", () => { transfer.browser = undefined; browserSession.removeListener("will-download", handleDownload); if (!started) finish(new Error("The download browser was closed before a download started.")); });
+      void browser.loadURL(url.href).catch((error: Error) => { finish(error); browser.close(); });
+    });
+  }
+
+  async start(input: StartDownloadInput): Promise<void> {
+    const catalogGame = this.database.getGame(input.gameId);
+    if (!catalogGame) throw new Error("Game not found.");
+    const url = safeUrl(input.url);
+    const { game, expectedBytes } = selectGameDownload(catalogGame, input);
     const selectedModIds = [...new Set(input.selectedModIds ?? [])];
     for (const modId of selectedModIds) {
       const mod = game.mods[modId];
@@ -403,6 +585,7 @@ export class DownloadManager {
     const migratedArchive = await this.migrateLegacyArchives(game.id, installDir, url);
     const archivePath = rootArchive ?? migratedArchive ?? preferredArchivePath;
     this.completedGames.delete(game.id);
+    this.expectedBytes.set(game.id, expectedBytes);
     this.database.saveDownload({
       gameId: game.id,
       status: "downloading",
@@ -414,6 +597,7 @@ export class DownloadManager {
       selectedModIds,
       appliedModIds: [],
       phase: null,
+      ...(input.version === undefined ? {} : { installedVersion: input.version }),
     });
     this.enqueueMods(game, installDir, selectedModIds);
     const transfer: Transfer = {};
@@ -557,8 +741,9 @@ export class DownloadManager {
     }
 
     const game = this.database.getGame(gameId);
+    const mods = game && modsForRecord(game, record);
     for (const modId of record.selectedModIds) {
-      const mod = game?.mods[modId];
+      const mod = mods?.[modId];
       const modUrl = mod && preferredModUrl(mod);
       if (!mod || !modUrl) continue;
       const extension = path.extname(new URL(modUrl).pathname).toLowerCase() ||
@@ -588,6 +773,15 @@ export class DownloadManager {
   }
 
   async cancel(gameId: number): Promise<void> {
+    const update = this.transfers.get(gameId);
+    if (update?.update) {
+      update.cancelled = true;
+      update.controller?.abort();
+      update.item?.cancel();
+      update.browser?.close();
+      await update.completion;
+      return;
+    }
     const record = this.database.getDownload(gameId);
     if (!record || !["downloading", "paused", "failed"].includes(record.status)) {
       throw new Error("Download cannot be cancelled in its current state.");
@@ -614,8 +808,9 @@ export class DownloadManager {
     await transfer?.completion;
     const partialArchives = [`${record.archivePath}.part`];
     const game = this.database.getGame(gameId);
+    const mods = game && modsForRecord(game, record);
     for (const modId of record.selectedModIds) {
-      const mod = game?.mods[modId];
+      const mod = mods?.[modId];
       const modUrl = mod && preferredModUrl(mod);
       if (!mod || !modUrl) continue;
       const url = new URL(modUrl);
@@ -733,8 +928,9 @@ export class DownloadManager {
       throw new Error("Stop the game before applying mods.");
     }
     if (this.transfers.has(gameId)) throw new Error("This game already has an active operation.");
-    const game = this.database.getGame(gameId);
-    if (!game) throw new Error("Game not found.");
+    const catalogGame = this.database.getGame(gameId);
+    if (!catalogGame) throw new Error("Game not found.");
+    const game = gameForRecord(catalogGame, record);
     const modIds = [...new Set(requestedModIds)];
     for (const modId of modIds) {
       if (!Number.isInteger(modId) || modId < 0 || !game.mods[modId]) {
@@ -782,10 +978,11 @@ export class DownloadManager {
       throw new Error("Only failed mod downloads can be retried.");
     }
     const record = this.database.getDownload(job.item.gameId);
-    const game = this.database.getGame(job.item.gameId);
-    if (!record || record.status !== "installed" || !game) {
+    const catalogGame = this.database.getGame(job.item.gameId);
+    if (!record || record.status !== "installed" || !catalogGame) {
       throw new Error("The game must be installed before retrying this mod.");
     }
+    const game = gameForRecord(catalogGame, record);
     if (this.transfers.has(game.id)) throw new Error("This game already has an active operation.");
     job.cancelled = false;
     job.manualBrowser = true;
@@ -911,7 +1108,8 @@ export class DownloadManager {
 
   private async removeModPartial(item: ModDownloadQueueItem): Promise<void> {
     const game = this.database.getGame(item.gameId);
-    const mod = game?.mods[item.modId];
+    const record = this.database.getDownload(item.gameId);
+    const mod = game && record ? modsForRecord(game, record)?.[item.modId] : undefined;
     const rawUrl = mod && preferredModUrl(mod);
     if (!mod || !rawUrl) return;
     const extension = modFileExtension(mod, new URL(rawUrl));
@@ -1140,8 +1338,9 @@ export class DownloadManager {
 
   private async finishInstall(gameId: number, archivePath: string, transfer: Transfer): Promise<void> {
     const record = this.database.getDownload(gameId);
-    const game = this.database.getGame(gameId);
-    if (!record || !game) throw new Error("Game disappeared while installing.");
+    const catalogGame = this.database.getGame(gameId);
+    if (!record || !catalogGame) throw new Error("Game disappeared while installing.");
+    const game = record.selectedModIds.length ? gameForRecord(catalogGame, record) : catalogGame;
     await mkdir(record.installDir, { recursive: true });
     const gameRoot = await findGameRootInArchive(archivePath, record.installDir);
     this.database.updateDownload(gameId, { gameRoot });

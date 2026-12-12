@@ -86,17 +86,17 @@ describe("Supabase catalog", () => {
         id: "69e2af3e-4128-4e15-95a0-b90e33ae11cd",
         name: "Sample Game",
         thumbnail_url: "https://covers.example/game.webp",
-        size_bytes: 4096,
+        thread_id: "12345",
+        versions: ["1.0", "0.9"],
         last_updated: "2026-11-01T00:00:00.000Z",
         tags: ["visual novel"],
-        game_details: {
+        game_details: [{
+          description: "Previous release.", version: "0.9", download_links: {}, mod_links: [],
+        }, {
           description: "A sample description.",
-          release_date: "2026-10-25",
           last_updated: "2026-11-02T00:00:00.000Z",
-          developer_links: { patreon: "https://patreon.com/example" },
           version: "1.0",
-          operating_systems: ["Windows", "Linux"],
-          download_links: { pixeldrain: "https://pixeldrain.com/u/example" },
+          download_links: { "win/linux": [{ file_ext: "zip", provider_slug: "pixeldrain", provider_name: "Pixeldrain", download_url: "https://pixeldrain.com/u/example", size_bytes: 4096 }] },
           mod_links: [{
             name: "Patch",
             download_links: { direct_link: "https://downloads.example/patch.zip" },
@@ -110,7 +110,7 @@ describe("Supabase catalog", () => {
               target_path: "%GAME_ROOT%/game/saves/1-5-LT1.save",
             }],
           }],
-        },
+        }],
       }],
       error: null,
     });
@@ -121,10 +121,13 @@ describe("Supabase catalog", () => {
     expect(snapshot).toMatchObject({ stale: false, error: null });
     expect(snapshot.games[0]).toMatchObject({
       name: "Sample Game",
-      sizeBytes: 4096,
+      threadId: "12345",
+      versions: ["1.0", "0.9"],
       description: "A sample description.",
-      releaseDate: "2026-10-25",
-      developerLinks: { patreon: "https://patreon.com/example" },
+      versionDetails: [
+        { version: "1.0", downloadLinks: { "win/linux": [{ provider_slug: "pixeldrain", size_bytes: 4096 }] } },
+        { version: "0.9" },
+      ],
       mods: [
         { name: "Patch", asset_type: "zip" },
         {
@@ -137,6 +140,108 @@ describe("Supabase catalog", () => {
         },
       ],
     });
+    database.close();
+  });
+
+  it("retains legacy download links when reading a pre-migration cache", () => {
+    const database = new LibraryDatabase(":memory:");
+    database.seed(JSON.stringify([{ name: "Cached Game", download_links: { host: "https://downloads.example/game.zip" } }]));
+
+    expect(database.listGames()[0]).toMatchObject({
+      downloadLinks: { host: "https://downloads.example/game.zip" },
+      versionDetails: undefined,
+    });
+    database.close();
+  });
+
+  it("persists the installed version through download record updates", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "catalog-version-"));
+    const database = new LibraryDatabase(":memory:");
+    try {
+      database.seed(JSON.stringify([{ name: "Cached Game", download_links: {} }]));
+      const game = database.listGames()[0];
+      database.saveDownload({
+        gameId: game.id, url: "https://downloads.example/game.zip", status: "installed",
+        archivePath: path.join(directory, "game.zip"), installDir: directory,
+        runAfter: false, installedVersion: "1.0",
+      });
+      database.updateDownload(game.id, { phaseDetail: "completed" });
+      expect(database.getDownload(game.id)?.installedVersion).toBe("1.0");
+      expect(database.listGames()[0].installedVersion).toBe("1.0");
+      expect(database.listLibrary()[0].installedVersion).toBe("1.0");
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes the installed version's mods instead of the newest version's mods", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "catalog-mods-"));
+    const database = new LibraryDatabase(":memory:");
+    try {
+      const mod = (name: string) => ({ name, download_links: {}, steps_to_apply: [] });
+      mocks.order.mockResolvedValue({
+        data: [{
+          id: "69e2af3e-4128-4e15-95a0-b90e33ae11cd", name: "Sample Game", tags: [],
+          versions: ["2.0", "1.0"],
+          game_details: [
+            { version: "2.0", mod_links: [mod("New mod")] },
+            { version: "1.0", mod_links: [mod("Old mod")] },
+          ],
+        }], error: null,
+      });
+      const snapshot = await makeService(database).refreshCatalog();
+      expect(snapshot.stale).toBe(false);
+      database.saveDownload({
+        gameId: snapshot.games[0].id, url: "https://downloads.example/game.zip", status: "installed",
+        archivePath: path.join(directory, "game.zip"), installDir: directory,
+        runAfter: false, installedVersion: "1.0",
+      });
+      expect(database.listLibrary()[0].mods.map((item) => item.name)).toEqual(["Old mod"]);
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the cached catalog when a versioned artifact has an unsupported OS", async () => {
+    const database = new LibraryDatabase(":memory:");
+    database.seed(JSON.stringify([{ name: "Cached Game", download_links: {} }]));
+    mocks.order.mockResolvedValue({
+      data: [{
+        id: "69e2af3e-4128-4e15-95a0-b90e33ae11cd",
+        name: "New Game", versions: ["1.0"], tags: [],
+        game_details: [{ version: "1.0", download_links: { android: [] } }],
+      }],
+      error: null,
+    });
+
+    const snapshot = await makeService(database).refreshCatalog();
+
+    expect(snapshot.stale).toBe(true);
+    expect(snapshot.games.map((game) => game.name)).toEqual(["Cached Game"]);
+    database.close();
+  });
+
+  it("rejects malformed artifacts without replacing the cached catalog", async () => {
+    const database = new LibraryDatabase(":memory:");
+    database.seed(JSON.stringify([{ name: "Cached Game", download_links: {} }]));
+    mocks.order.mockResolvedValue({
+      data: [{
+        id: "69e2af3e-4128-4e15-95a0-b90e33ae11cd",
+        name: "New Game", versions: ["1.0"], tags: [],
+        game_details: [{ version: "1.0", download_links: { win: [{
+          file_ext: "zip", provider_slug: "host", provider_name: "Host",
+          download_url: "https://downloads.example/game.zip", size_bytes: -1,
+        }] } }],
+      }],
+      error: null,
+    });
+
+    const snapshot = await makeService(database).refreshCatalog();
+
+    expect(snapshot.stale).toBe(true);
+    expect(snapshot.games.map((game) => game.name)).toEqual(["Cached Game"]);
     database.close();
   });
 

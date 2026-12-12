@@ -1,4 +1,4 @@
-import { BrowserWindow, dialog, ipcMain, shell, type OpenDialogOptions } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell, type OpenDialogOptions } from "electron";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -8,6 +8,8 @@ import type { LibraryManager } from "./library-manager";
 import type { Launcher } from "./launcher";
 import type { SupabaseService } from "./supabase-service";
 import { authCredentialsSchema, externalUrlSchema } from "./ipc-validation";
+import { operatingSystems } from "../../src/shared/types";
+import { dismissManualUpdate, getManualUpdate } from "./updater";
 
 const gameIdSchema = z.number().int().positive();
 const applyModsSchema = z.object({
@@ -20,6 +22,9 @@ const startDownloadSchema = z.object({
   destination: z.string().min(1).max(4096),
   runAfter: z.boolean(),
   selectedModIds: z.array(z.number().int().nonnegative()).max(100),
+  version: z.string().trim().min(1).max(256).optional(),
+  operatingSystem: z.enum(operatingSystems).optional(),
+  isUpdate: z.boolean().optional(),
 }).strict();
 function assertTrustedSender(senderUrl: string, trustedUrl: string): void {
   if (new URL(senderUrl).href === new URL(trustedUrl).href) return;
@@ -43,6 +48,9 @@ export function registerIpc(
       return handler(...args);
     });
   };
+  handle("library:get-app-version", () => app.getVersion());
+  handle("library:get-manual-update", () => getManualUpdate());
+  handle("library:dismiss-manual-update", () => dismissManualUpdate());
   handle("library:list-games", () => database.listGames(new Set([...launcher.runningIds(), ...downloads.activeGameIds()])));
   handle("library:refresh-catalog", () => supabase.refreshCatalog());
   handle("library:get-auth-state", () => supabase.getAuthState());
@@ -70,6 +78,10 @@ export function registerIpc(
   });
   handle("library:start-download", async (input) => {
     const parsed = startDownloadSchema.parse(input);
+    if (parsed.isUpdate) {
+      if (parsed.runAfter || parsed.selectedModIds.length) throw new Error("Updates cannot apply mods or launch automatically.");
+      return downloads.startInstalledUpdate(parsed);
+    }
     const destination = path.resolve(parsed.destination);
     if (!path.isAbsolute(parsed.destination) || !existsSync(destination) ||
         !statSync(destination).isDirectory()) {

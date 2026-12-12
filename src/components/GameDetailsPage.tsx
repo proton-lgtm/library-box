@@ -10,6 +10,10 @@ interface GameDetailsPageProps extends ReloadProps {
   downloading: boolean;
   onBack: () => void;
   onDownload: () => void;
+  selectedVersion?: string;
+  onSelectVersion?: (version: string) => void;
+  installedVersion?: string | null;
+  onUpdate?: () => void;
   onViewDownloads: () => void;
   onLaunch: () => void;
   onApplyMods: () => void;
@@ -22,6 +26,10 @@ export function GameDetailsPage({
   downloading,
   onBack,
   onDownload,
+  selectedVersion,
+  onSelectVersion,
+  installedVersion,
+  onUpdate,
   onViewDownloads,
   onLaunch,
   onApplyMods,
@@ -29,7 +37,18 @@ export function GameDetailsPage({
   onReload,
   reloading,
 }: GameDetailsPageProps) {
-  const mainDownload = bestDownloadLink(game);
+  const version = selectedVersion ?? game.versions?.[0] ?? game.version ?? undefined;
+  const versionDetails = game.versionDetails?.find((item) => item.version === version);
+  const artifacts = versionDetails ? Object.values(versionDetails.downloadLinks).flat() : [];
+  const mainArtifact = artifacts.find((item) => item.download_url);
+  const mainDownload = game.versionDetails !== undefined ? mainArtifact?.download_url : bestDownloadLink(game);
+  const latestVersion = game.versions?.[0];
+  const latestDetails = game.versionDetails?.find((item) => item.version === latestVersion);
+  const latestHasDownload = latestDetails && Object.values(latestDetails.downloadLinks).some((items) => items?.some((item) => item.download_url));
+  const canUpdate = installed && onUpdate && latestVersion !== undefined && latestVersion !== installedVersion && latestHasDownload;
+  const mods = versionDetails?.mods ?? game.mods;
+  const description = versionDetails?.description ?? game.description;
+  const sizeBytes = mainArtifact?.size_bytes ?? game.sizeBytes;
 
   return (
     <section className="detail-page">
@@ -41,9 +60,13 @@ export function GameDetailsPage({
         <div className="detail-art"><Cover game={game} /></div>
         <div className="detail-info">
           <h1>{game.name}</h1>
-          {game.description && <p className="detail-description">{game.description}</p>}
+          {description && <p className="detail-description">{description}</p>}
           <div className="game-meta">
-            {game.version && <span><Layers3 size={16} /> Version {game.version}</span>}
+            {game.versions && game.versions.length > 0 && onSelectVersion ? (
+              <span><Layers3 size={16} /><label>Version <select aria-label="Version" value={version ?? ""} onChange={(event) => onSelectVersion(event.target.value)} style={{ background: "#1c1835", color: "inherit", border: 0 }}>
+                {game.versions.map((item) => <option key={item} value={item}>{item || "Unknown"}</option>)}
+              </select></label></span>
+            ) : version !== undefined && <span><Layers3 size={16} /> Version {version || "Unknown"}</span>}
             {game.operatingSystems?.map((operatingSystem) => <span key={operatingSystem}><Globe2 size={16} /> {operatingSystem}</span>)}
             {game.releaseDate && <span><CalendarDays size={16} /> Release date: {formatDate(game.releaseDate)}</span>}
             {game.lastUpdated && <span><RefreshCw size={16} /> Last updated: {formatDate(game.lastUpdated)}</span>}
@@ -59,11 +82,11 @@ export function GameDetailsPage({
               <div className="download-panel-body">
                 <div className="provider-detail">
                   <span className="panel-icon"><Layers3 size={25} /></span>
-                  <span><small>Host</small><strong>{mainDownload ? displayLabel(Object.keys(game.downloadLinks).find((key) => game.downloadLinks[key] === mainDownload) ?? "Download") : "Unavailable"}</strong></span>
+                  <span><small>Host</small><strong>{mainDownload ? mainArtifact?.provider_name || displayLabel(Object.keys(game.downloadLinks).find((key) => game.downloadLinks[key] === mainDownload) ?? "Download") : "Unavailable"}</strong></span>
                 </div>
                 <div className="provider-detail">
                   <span className="panel-icon"><Layers3 size={25} /></span>
-                  <span><small>File size</small><strong>{game.sizeBytes == null ? "—" : formatBytes(game.sizeBytes)}</strong></span>
+                  <span><small>File size</small><strong>{sizeBytes == null ? "—" : formatBytes(sizeBytes)}</strong></span>
                 </div>
                 <button
                   className="button-primary"
@@ -73,15 +96,16 @@ export function GameDetailsPage({
                   {installed ? <Play size={18} /> : <ArrowDownToLine size={18} />}
                   {installed ? "Play" : downloading ? "Downloading" : "Download"}
                 </button>
+                {canUpdate && <button className="button-secondary" disabled={downloading} onClick={onUpdate}><RefreshCw size={18} /> Update to {latestVersion || "Unknown"}</button>}
               </div>
               <p className="safe-note"><ShieldCheck size={16} /> Secure &amp; safe download · External link</p>
             </section>
 
-            {game.mods.length > 0 && (
+            {mods.length > 0 && (
               <section className="detail-panel mods-panel">
                 <h2><Puzzle size={21} /> Mods &amp; extras</h2>
                 <div className="mods-list">
-                  {game.mods.map((mod, index) => {
+                  {mods.map((mod, index) => {
                     return (
                       <article className="mod-card" key={`${mod.name}-${index}`}>
                         <span className="mod-icon"><Puzzle size={27} /></span>

@@ -53,18 +53,21 @@ export function DownloadsPage({
       for (const gameId of next) {
         if (!liveGameIds.has(gameId)) next.delete(gameId);
       }
+      for (const gameId of previousModActivity.current.keys()) {
+        if (!liveGameIds.has(gameId)) previousModActivity.current.delete(gameId);
+      }
       for (const { game, mods } of groups) {
         const hasActiveMods = mods.some((mod) => !["completed", "cancelled"].includes(mod.status));
         const previous = previousModActivity.current.get(game.gameId);
-        if (previous === undefined || previous !== hasActiveMods) {
-          if (hasActiveMods) next.add(game.gameId);
-          else next.delete(game.gameId);
+        const standaloneMods = mods.length > 0 && !downloads.some((item) => item.kind === "game" && item.gameId === game.gameId);
+        if ((hasActiveMods && previous !== true) || (previous === undefined && standaloneMods)) {
+          next.add(game.gameId);
         }
         previousModActivity.current.set(game.gameId, hasActiveMods);
       }
       return next;
     });
-  }, [groups]);
+  }, [groups, downloads]);
 
   useEffect(() => {
     const now = Date.now();
@@ -180,16 +183,16 @@ export function DownloadsPage({
                           <ChevronDown size={17} />
                         </button>
                       )}
-                      {game.status === "downloading" && !isProcessing ? (
+                      {!game.isUpdate && game.status === "downloading" && !isProcessing ? (
                         <button className="icon-button" onClick={() => onPause(game.gameId)} aria-label="Pause"><Pause size={17} /></button>
-                      ) : game.status === "failed" && onManual ? (
+                      ) : !game.isUpdate && game.status === "failed" && onManual ? (
                         <button className="action-button" onClick={() => onManual(game.gameId)}>Try Manually</button>
-                      ) : game.status === "paused" ? (
+                      ) : !game.isUpdate && game.status === "paused" ? (
                         <button className="action-button" onClick={() => onResume(game.gameId)} aria-label={`Resume ${game.gameName}`}><Play size={16} /></button>
                       ) : game.status === "completed" ? (
                         <button className="action-button" onClick={onGoToLibrary}>Go to Library</button>
                       ) : null}
-                      {["downloading", "paused", "failed"].includes(game.status) && !isProcessing && (
+                      {["downloading", "paused", "failed"].includes(game.status) && !isProcessing && (!game.isUpdate || game.status === "downloading") && (
                         <button className="icon-button cancel-button" onClick={() => onCancel(game.gameId)} aria-label={`Cancel ${game.gameName}`}><X size={18} /></button>
                       )}
                       {dismissible && (

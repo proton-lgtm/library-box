@@ -10,7 +10,7 @@ import { LibraryManager } from "./library-manager";
 import { desktopUserDataPath, portableUserDataPath } from "./portable-path";
 import { createEncryptedSessionStorage, type AuthSessionStorage } from "./secure-session-storage";
 import { SupabaseService } from "./supabase-service";
-import { startAutoUpdates } from "./updater";
+import { onManualUpdate, startAutoUpdates } from "./updater";
 
 declare const __SUPABASE_URL__: string;
 declare const __SUPABASE_PUBLISHABLE_KEY__: string;
@@ -89,6 +89,7 @@ void app.whenReady().then(async () => {
   database.recoverInterruptedDownloads();
   const launcher = new Launcher(database);
   const downloads = new DownloadManager(database, launcher);
+  await downloads.recoverInstalledUpdates();
   let sessionStorage: AuthSessionStorage | undefined;
   try {
     sessionStorage = await createEncryptedSessionStorage(userDataDirectory, safeStorage);
@@ -109,6 +110,12 @@ void app.whenReady().then(async () => {
     console.error("Could not initialize Supabase authentication.", error);
   });
   createWindow(downloads, launcher, supabase);
+  const unsubscribeManualUpdate = onManualUpdate((state) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("library:manual-update", state);
+    }
+  });
+  app.once("before-quit", unsubscribeManualUpdate);
   startAutoUpdates();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow(downloads, launcher, supabase);

@@ -1,6 +1,6 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
-import type { AuthCredentials, AuthState, CatalogSnapshot } from "../../src/shared/types";
+import { operatingSystems, type AuthCredentials, type AuthState, type CatalogSnapshot } from "../../src/shared/types";
 import { createMemorySessionStorage, type AuthSessionStorage } from "./secure-session-storage";
 import { type CatalogEntry, LibraryDatabase } from "./database";
 
@@ -44,24 +44,29 @@ const modSchema = z.object({
     context.addIssue({ code: "custom", message: "target_path is only supported for file assets." });
   }
 });
+const artifactSchema = z.object({
+  file_ext: z.string(),
+  provider_slug: z.string().trim().min(1),
+  provider_name: z.string().trim().min(1),
+  download_url: httpsUrl,
+  size_bytes: z.number().int().nonnegative().safe().optional(),
+}).strict();
 const gameDetailsSchema = z.object({
   description: z.string().default(""),
-  release_date: z.string().nullable().optional(),
   last_updated: z.string().nullable().optional(),
-  developer_links: linkRecordSchema.default({}),
-  version: z.string().nullable().optional(),
-  operating_systems: z.array(z.string()).default([]),
-  download_links: linkRecordSchema.default({}),
+  version: z.string().trim().min(1),
+  download_links: z.partialRecord(z.enum(operatingSystems), z.array(artifactSchema)).default({}),
   mod_links: z.array(modSchema).default([]),
-}).strict().nullable().optional();
+}).strict();
 const catalogGameSchema = z.object({
   id: z.string().uuid(),
   name: z.string().trim().min(1),
   thumbnail_url: z.union([httpsUrl, z.literal("")]).nullable().optional(),
-  size_bytes: z.number().int().nonnegative().nullable().optional(),
+  thread_id: z.string().nullable().optional(),
+  versions: z.array(z.string().trim().min(1)).default([]),
   last_updated: z.string().nullable().optional(),
   tags: z.array(z.string()).default([]),
-  game_details: gameDetailsSchema,
+  game_details: z.array(gameDetailsSchema).default([]),
 }).strict();
 const catalogSchema = z.array(catalogGameSchema);
 
@@ -174,7 +179,7 @@ export class SupabaseService {
       }
       const { data, error } = await this.client
         .from("games")
-        .select("id,name,thumbnail_url,size_bytes,last_updated,tags,game_details(description,release_date,last_updated,developer_links,version,operating_systems,download_links,mod_links)")
+        .select("id,name,thumbnail_url,thread_id,versions,last_updated,tags,game_details(description,last_updated,version,download_links,mod_links)")
         .order("name", { ascending: true });
       if (error) throw error;
       const catalog = catalogSchema.parse(data);
@@ -286,21 +291,39 @@ export class SupabaseService {
 }
 
 function toCatalogEntry(game: z.infer<typeof catalogGameSchema>): CatalogEntry {
-  const details = game.game_details ?? null;
+  const orderedDetails = [...game.game_details].sort((a, b) => {
+    const aIndex = game.versions.indexOf(a.version);
+    const bIndex = game.versions.indexOf(b.version);
+    return (aIndex < 0 ? Number.MAX_SAFE_INTEGER : aIndex) - (bIndex < 0 ? Number.MAX_SAFE_INTEGER : bIndex);
+  });
+  const details = orderedDetails[0];
+  const legacyLinks: Record<string, string> = {};
+  for (const artifacts of Object.values(details?.download_links ?? {})) {
+    for (const artifact of artifacts ?? []) legacyLinks[artifact.provider_slug] ??= artifact.download_url;
+  }
   return {
     id: game.id,
+    threadId: game.thread_id ?? null,
+    versions: game.versions,
+    versionDetails: orderedDetails.map((detail) => ({
+      version: detail.version,
+      description: detail.description,
+      detailsLastUpdated: detail.last_updated ?? null,
+      downloadLinks: detail.download_links,
+      mods: detail.mod_links,
+    })),
     name: game.name,
     thumbnail: game.thumbnail_url ?? "",
-    sizeBytes: game.size_bytes ?? null,
+    sizeBytes: null,
     lastUpdated: game.last_updated ?? null,
     tags: game.tags,
     description: details?.description ?? "",
-    releaseDate: details?.release_date ?? null,
+    releaseDate: null,
     detailsLastUpdated: details?.last_updated ?? null,
-    developerLinks: details?.developer_links ?? {},
+    developerLinks: {},
     version: details?.version ?? null,
-    operatingSystems: details?.operating_systems ?? [],
-    downloadLinks: details?.download_links ?? {},
+    operatingSystems: Object.keys(details?.download_links ?? {}),
+    downloadLinks: legacyLinks,
     mods: details?.mod_links ?? [],
   };
 }

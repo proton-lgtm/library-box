@@ -1,6 +1,6 @@
 import type { DownloadQueueItem } from "../shared/types";
 
-export function QueueProgress({ download, label }: { download: DownloadQueueItem; label: string }) {
+export function QueueProgress({ download, label, showPercentage = true }: { download: DownloadQueueItem; label: string; showPercentage?: boolean }) {
   const processing = download.status === "applying" || download.phase === "extracting" ||
     download.phase === "finalizing" || download.phase === "applying-mods";
   const total = download.totalBytes ?? (download.kind === "game" ? download.expectedBytes : null);
@@ -12,7 +12,7 @@ export function QueueProgress({ download, label }: { download: DownloadQueueItem
         : download.status === "downloading" ? undefined : 0;
   return (
     <div className="queue-progress">
-      {processing && progress !== undefined && (
+      {showPercentage && processing && progress !== undefined && (
         <span className="extraction-percentage">{Math.round(progress)}%</span>
       )}
       <div

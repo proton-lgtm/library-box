@@ -1,9 +1,34 @@
-import { app, dialog, net, shell } from "electron";
+import { app, dialog, net } from "electron";
 import { autoUpdater } from "electron-updater";
+import type { ManualUpdateNotification } from "../../src/shared/types";
 
 export const RELEASE_PAGE = "https://github.com/proton-lgtm/library-box/releases";
 const RELEASE_API = "https://api.github.com/repos/proton-lgtm/library-box/releases/latest";
 const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+
+let manualUpdate: ManualUpdateNotification | null = null;
+let manualUpdateDismissed = false;
+const manualUpdateListeners = new Set<(state: ManualUpdateNotification | null) => void>();
+
+export function getManualUpdate(): ManualUpdateNotification | null {
+  return manualUpdate ? { ...manualUpdate } : null;
+}
+
+export function onManualUpdate(callback: (state: ManualUpdateNotification | null) => void): () => void {
+  manualUpdateListeners.add(callback);
+  return () => { manualUpdateListeners.delete(callback); };
+}
+
+function notifyManualUpdate(): void {
+  for (const listener of manualUpdateListeners) listener(getManualUpdate());
+}
+
+export function dismissManualUpdate(): void {
+  manualUpdateDismissed = true;
+  if (!manualUpdate) return;
+  manualUpdate = null;
+  notifyManualUpdate();
+}
 
 export function isNewerStableRelease(tag: string, current: string): boolean {
   const release = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(tag);
@@ -75,18 +100,10 @@ export function startAutoUpdates(): () => void {
         if (typeof release !== "object" || !release) return;
         const { tag_name: tag, draft, prerelease } = release as Record<string, unknown>;
         if (typeof tag !== "string" || draft || prerelease ||
-            !isNewerStableRelease(tag, app.getVersion()) || offeredVersion === tag || stopped) return;
-        offeredVersion = tag;
-        const choice = await dialog.showMessageBox({
-          type: "info",
-          title: "Playmart update available",
-          message: `Playmart ${tag} is available.`,
-          detail: "This package requires a manual update. Download the matching package from GitHub Releases; your library stays in its existing data folder.",
-          buttons: ["Open downloads", "Later"],
-          defaultId: 1,
-          cancelId: 1,
-        });
-        if (!stopped && choice.response === 0) await shell.openExternal(`${RELEASE_PAGE}/tag/${tag}`);
+            !isNewerStableRelease(tag, app.getVersion()) || manualUpdate?.version === tag ||
+            manualUpdateDismissed || stopped) return;
+        manualUpdate = { version: tag, url: RELEASE_PAGE };
+        notifyManualUpdate();
       }
     } catch {
       onError();

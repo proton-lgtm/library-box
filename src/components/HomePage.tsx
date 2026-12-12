@@ -4,10 +4,11 @@ import { ReloadButton, type ReloadProps } from "./ReloadButton";
 
 interface HomePageProps extends ReloadProps {
   games: Game[];
+  appVersion: string | null;
   onSelect: (game: Game) => void;
 }
 
-export function HomePage({ games, onSelect, onReload, reloading }: HomePageProps) {
+export function HomePage({ games, appVersion, onSelect, onReload, reloading }: HomePageProps) {
   return (
     <section className="content-page">
       <div className="page-heading-row">
@@ -27,6 +28,7 @@ export function HomePage({ games, onSelect, onReload, reloading }: HomePageProps
           ))}
         </div>
       ) : <div className="empty-state">No games found</div>}
+      {appVersion && <footer className="home-version-footer" aria-label="App version">v{appVersion}</footer>}
     </section>
   );
 }

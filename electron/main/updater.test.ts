@@ -17,12 +17,18 @@ vi.mock("electron-updater", async () => {
     autoDownload: false, autoInstallOnAppQuit: true, allowPrerelease: true, allowDowngrade: true,
   }) };
 });
-import { autoUpdater } from "electron-updater";
-import { isNewerStableRelease, startAutoUpdates, supportsAutomaticUpdates } from "./updater";
-
-const events = autoUpdater as EventEmitter;
+let updater: typeof import("./updater");
+let autoUpdater: typeof import("electron-updater")["autoUpdater"];
+let events: EventEmitter;
+const isNewerStableRelease = (tag: string, current: string) => updater.isNewerStableRelease(tag, current);
+const supportsAutomaticUpdates = (platform: string, environment: NodeJS.ProcessEnv) => updater.supportsAutomaticUpdates(platform, environment);
+const startAutoUpdates = () => updater.startAutoUpdates();
 let stop: (() => void) | undefined;
-beforeEach(() => {
+beforeEach(async () => {
+  vi.resetModules();
+  updater = await import("./updater");
+  ({ autoUpdater } = await import("electron-updater"));
+  events = autoUpdater as EventEmitter;
   vi.clearAllMocks();
   vi.useFakeTimers();
   mocks.app.isPackaged = true;
@@ -105,19 +111,112 @@ describe("automatic updates", () => {
   });
 });
 
-describe.skipIf(process.platform !== "win32")("portable update fallback", () => {
-  beforeEach(() => { vi.stubEnv("PORTABLE_EXECUTABLE_DIR", "portable"); });
-  it("opens only the trusted release URL after approval", async () => {
-    mocks.showMessageBox.mockResolvedValue({ response: 0 });
-    stop = startAutoUpdates();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(mocks.checkForUpdates).not.toHaveBeenCalled();
-    expect(mocks.openExternal).toHaveBeenCalledWith("https://github.com/proton-lgtm/library-box/releases/tag/v0.1.4");
+describe("manual update notifications", () => {
+  beforeEach(() => {
+    vi.stubGlobal("process", { ...process, platform: "win32" });
+    vi.stubEnv("PORTABLE_EXECUTABLE_DIR", "portable");
   });
-  it.each(["v0.1.2", "v0.1.3", "https://evil.invalid", "v0.1.4-beta.1"])("ignores %s", async (tag) => {
-    mocks.fetch.mockResolvedValue({ ok: true, json: async () => ({ tag_name: tag }) });
+  afterEach(() => { vi.unstubAllGlobals(); });
+  it("retains a notification for late renderers without opening a native dialog", async () => {
+    expect(updater.getManualUpdate()).toBeNull();
+    const listener = vi.fn();
+    const unsubscribe = updater.onManualUpdate(listener);
     stop = startAutoUpdates();
     await vi.advanceTimersByTimeAsync(0);
+    const expected = { version: "v0.1.4", url: updater.RELEASE_PAGE };
+    expect(mocks.checkForUpdates).not.toHaveBeenCalled();
+    expect(mocks.showMessageBox).not.toHaveBeenCalled();
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    expect(updater.getManualUpdate()).toEqual(expected);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(expected);
+    const snapshot = updater.getManualUpdate()!;
+    snapshot.url = "https://untrusted.example/";
+    expect(updater.getManualUpdate()).toEqual(expected);
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000);
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenCalledOnce();
+    unsubscribe();
+    updater.dismissManualUpdate();
+    expect(listener).toHaveBeenCalledOnce();
+  });
+  it("dismisses for the entire process, including newer releases and restarted checks", async () => {
+    const listener = vi.fn();
+    updater.onManualUpdate(listener);
+    stop = startAutoUpdates();
+    await vi.advanceTimersByTimeAsync(0);
+    updater.dismissManualUpdate();
+    expect(updater.getManualUpdate()).toBeNull();
+    expect(listener).toHaveBeenLastCalledWith(null);
+    mocks.fetch.mockResolvedValue({ ok: true, json: async () => ({ tag_name: "v0.2.0" }) });
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000);
+    stop();
+    stop = startAutoUpdates();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.getManualUpdate()).toBeNull();
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(mocks.showMessageBox).not.toHaveBeenCalled();
+  });
+  it("resets dismissal only when process-scoped module state is recreated", async () => {
+    updater.dismissManualUpdate();
+    vi.resetModules();
+    updater = await import("./updater");
+    ({ autoUpdater } = await import("electron-updater"));
+    events = autoUpdater as EventEmitter;
+    stop = startAutoUpdates();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.getManualUpdate()).toEqual({ version: "v0.1.4", url: updater.RELEASE_PAGE });
+  });
+  it("retries failed manual checks without interrupting offline usage", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.fetch.mockRejectedValueOnce(new Error("offline"));
+    stop = startAutoUpdates();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.getManualUpdate()).toBeNull();
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000);
+    expect(updater.getManualUpdate()).toEqual({ version: "v0.1.4", url: updater.RELEASE_PAGE });
+    expect(mocks.showMessageBox).not.toHaveBeenCalled();
+  });
+  it("suppresses an in-flight release lookup when dismissed", async () => {
+    let resolve: (value: unknown) => void = () => {};
+    mocks.fetch.mockReturnValue(new Promise((done) => { resolve = done; }));
+    stop = startAutoUpdates();
+    updater.dismissManualUpdate();
+    resolve({ ok: true, json: async () => ({ tag_name: "v0.1.4" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.getManualUpdate()).toBeNull();
+  });
+  it("ignores an in-flight lookup after stopping", async () => {
+    let resolve: (value: unknown) => void = () => {};
+    mocks.fetch.mockReturnValue(new Promise((done) => { resolve = done; }));
+    stop = startAutoUpdates();
+    stop();
+    resolve({ ok: true, json: async () => ({ tag_name: "v0.1.4" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.getManualUpdate()).toBeNull();
+  });
+  it("publishes newer stable releases using only the fixed trusted URL", async () => {
+    stop = startAutoUpdates();
+    await vi.advanceTimersByTimeAsync(0);
+    mocks.fetch.mockResolvedValue({ ok: true, json: async () => ({ tag_name: "v0.2.0", html_url: "https://evil.invalid/" }) });
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000);
+    expect(updater.getManualUpdate()).toEqual({ version: "v0.2.0", url: updater.RELEASE_PAGE });
+  });
+  it("skips development builds", async () => {
+    mocks.app.isPackaged = false;
+    stop = startAutoUpdates();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(updater.getManualUpdate()).toBeNull();
+  });
+  it.each([
+    { tag_name: "v0.1.2" }, { tag_name: "v0.1.3" }, { tag_name: "https://evil.invalid" },
+    { tag_name: "v0.1.4-beta.1" }, { tag_name: "v0.1.4", draft: true },
+    { tag_name: "v0.1.4", prerelease: true }, null,
+  ])("ignores invalid, old, or non-stable releases: %j", async (release) => {
+    mocks.fetch.mockResolvedValue({ ok: true, json: async () => release });
+    stop = startAutoUpdates();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.getManualUpdate()).toBeNull();
     expect(mocks.showMessageBox).not.toHaveBeenCalled();
   });
 });

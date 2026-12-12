@@ -34,9 +34,36 @@ export interface GameMod {
   steps_to_apply: ModStep[];
 }
 
+export const operatingSystems = [
+  "win", "mac", "linux", "win/linux", "win-compressed", "mac-compressed", "linux-compressed", "win/linux-compressed",
+] as const;
+export type OperatingSystem = typeof operatingSystems[number];
+
+export interface DownloadArtifact {
+  file_ext: string;
+  provider_slug: string;
+  provider_name: string;
+  download_url: string;
+  size_bytes?: number;
+}
+
+export type DownloadLinks = Partial<Record<OperatingSystem, DownloadArtifact[]>>;
+
+export interface GameVersionDetails {
+  version: string;
+  description: string;
+  detailsLastUpdated: string | null;
+  downloadLinks: DownloadLinks;
+  mods: GameMod[];
+}
+
 export interface Game {
   id: number;
   supabaseId?: string | null;
+  threadId?: string | null;
+  versions?: string[];
+  versionDetails?: GameVersionDetails[];
+  installedVersion?: string | null;
   name: string;
   thumbnail: string;
   sizeBytes?: number | null;
@@ -79,6 +106,7 @@ export interface GameDownloadRecord {
   bytesDownloaded: number;
   totalBytes: number | null;
   expectedBytes?: number | null;
+  installedVersion?: string | null;
   error: string | null;
   installDir: string;
   phase?: DownloadPhase | null;
@@ -104,6 +132,7 @@ interface DownloadQueueItemBase {
 
 export interface GameDownloadQueueItem extends DownloadQueueItemBase {
   kind: "game";
+  isUpdate?: boolean;
   expectedBytes: number | null;
 }
 
@@ -151,9 +180,21 @@ export interface StartDownloadInput {
   destination: string;
   runAfter: boolean;
   selectedModIds: number[];
+  version?: string;
+  operatingSystem?: OperatingSystem;
+  isUpdate?: boolean;
+}
+
+export interface ManualUpdateNotification {
+  version: string;
+  url: string;
 }
 
 export interface DesktopApi {
+  getAppVersion(): Promise<string>;
+  getManualUpdate(): Promise<ManualUpdateNotification | null>;
+  dismissManualUpdate(): Promise<void>;
+  onManualUpdate(callback: (state: ManualUpdateNotification | null) => void): () => void;
   listGames(): Promise<Game[]>;
   refreshCatalog(): Promise<CatalogSnapshot>;
   getAuthState(): Promise<AuthState>;

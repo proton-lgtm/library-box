@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
-import type { AuthCredentials, AuthState, DownloadQueueItem, Game, InstalledGame } from "./shared/types";
+import type { AuthCredentials, AuthState, DownloadQueueItem, Game, InstalledGame, ManualUpdateNotification, StartDownloadInput } from "./shared/types";
 import { AppShell, type Page } from "./components/AppShell";
 import { ApplyModsDialog } from "./components/ApplyModsDialog";
 import { DeleteDialog } from "./components/DeleteDialog";
@@ -10,6 +10,7 @@ import { GameDetailsPage } from "./components/GameDetailsPage";
 import { HomePage } from "./components/HomePage";
 import { LibraryPage } from "./components/LibraryPage";
 import { ProfileDialog } from "./components/ProfileDialog";
+import { ManualUpdateBanner } from "./components/ManualUpdateBanner";
 import { formatDate } from "./components/format";
 
 const INSTALL_FOLDER_KEY = "game-library.install-folder";
@@ -25,9 +26,13 @@ function App() {
     () => localStorage.getItem(INSTALL_FOLDER_KEY) ?? "",
   );
   const [downloadDialog, setDownloadDialog] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [versionSelection, setVersionSelection] = useState<{ gameId: number; version: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<InstalledGame | null>(null);
   const [modsTarget, setModsTarget] = useState<InstalledGame | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [manualUpdate, setManualUpdate] = useState<ManualUpdateNotification | null>(null);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
   const [starting, setStarting] = useState(false);
   const [applyingMods, setApplyingMods] = useState(false);
@@ -112,6 +117,27 @@ function App() {
   }, [refresh, refreshCatalog]);
 
   useEffect(() => {
+    let disposed = false;
+    void window.library.getAppVersion().then((version) => {
+      if (!disposed) setAppVersion(version);
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let receivedUpdate = false;
+    const unsubscribe = window.library.onManualUpdate((update) => {
+      receivedUpdate = true;
+      if (!disposed) setManualUpdate(update);
+    });
+    void window.library.getManualUpdate().then((update) => {
+      if (!disposed && !receivedUpdate) setManualUpdate(update);
+    }).catch(() => {});
+    return () => { disposed = true; unsubscribe(); };
+  }, []);
+
+  useEffect(() => {
     if (destination) localStorage.setItem(INSTALL_FOLDER_KEY, destination);
   }, [destination]);
 
@@ -123,6 +149,10 @@ function App() {
   const selectedInstalledGame = selected
     ? library.find((game) => game.id === selected.id)
     : undefined;
+  const selectedVersion = selected && versionSelection?.gameId === selected.id &&
+    selected.versions?.includes(versionSelection.version)
+    ? versionSelection.version
+    : selected?.versions?.[0];
 
   const chooseDestination = async () => {
     try {
@@ -133,13 +163,14 @@ function App() {
     }
   };
 
-  const beginDownload = async (options: { url: string; runAfter: boolean; selectedModIds: number[] }) => {
-    if (!selected || !destination) return;
+  const beginDownload = async (options: Omit<StartDownloadInput, "gameId" | "destination">) => {
+    const target = updating ? selectedInstalledGame?.installDir : destination;
+    if (!selected || !target) return;
     setStarting(true);
     try {
       await window.library.startDownload({
         gameId: selected.id,
-        destination,
+        destination: target,
         ...options,
       });
       setDownloadDialog(false);
@@ -262,6 +293,7 @@ function App() {
       showSearch={!selected && (page === "home" || page === "library")}
       authState={authState}
       maximized={maximized}
+      downloads={downloads}
       onNavigate={navigate}
       onSearch={setSearch}
       onOpenProfile={() => setProfileOpen(true)}
@@ -269,6 +301,16 @@ function App() {
       onToggleMaximize={() => void toggleMaximize()}
       onClose={() => runWindowAction(() => window.library.closeWindow())}
     >
+      {!selected && page === "home" && manualUpdate && (
+        <ManualUpdateBanner
+          version={manualUpdate.version}
+          onOpen={() => openExternal(manualUpdate.url)}
+          onDismiss={() => void runAction(async () => {
+            await window.library.dismissManualUpdate();
+            setManualUpdate(null);
+          })}
+        />
+      )}
       {catalogStale && (
         <div className="catalog-status" role="status">
           <span>
@@ -295,7 +337,11 @@ function App() {
           installed={installedIds.has(selected.id)}
           downloading={downloads.some((download) => download.kind === "game" && download.gameId === selected.id && !["cancelled", "completed"].includes(download.status))}
           onBack={() => setSelected(null)}
-          onDownload={() => setDownloadDialog(true)}
+          selectedVersion={selectedVersion}
+          onSelectVersion={(version) => setVersionSelection({ gameId: selected.id, version })}
+          installedVersion={selectedInstalledGame?.installedVersion}
+          onDownload={() => { setUpdating(false); setDownloadDialog(true); }}
+          onUpdate={() => { setUpdating(true); setDownloadDialog(true); }}
           onViewDownloads={() => {
             setSelected(null);
             setPage("downloads");
@@ -309,7 +355,7 @@ function App() {
           reloading={catalogRefreshing}
         />
       ) : page === "home" ? (
-        <HomePage games={filteredGames} onSelect={setSelected} onReload={() => void refreshCatalog()} reloading={catalogRefreshing} />
+        <HomePage games={filteredGames} appVersion={appVersion} onSelect={setSelected} onReload={() => void refreshCatalog()} reloading={catalogRefreshing} />
       ) : page === "downloads" ? (
         <DownloadsPage
           downloads={downloads}
@@ -364,8 +410,10 @@ function App() {
       {downloadDialog && selected && (
         <DownloadDialog
           game={selected}
-          destination={destination}
+          destination={updating ? selectedInstalledGame?.installDir ?? "" : destination}
           starting={starting}
+          selectedVersion={selectedVersion}
+          isUpdate={updating}
           onChooseDestination={chooseDestination}
           onStart={beginDownload}
           onClose={() => setDownloadDialog(false)}

@@ -1,7 +1,15 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { AuthCredentials, DesktopApi, DownloadUpdate, StartDownloadInput } from "../../src/shared/types";
+import type { AuthCredentials, DesktopApi, DownloadUpdate, ManualUpdateNotification, StartDownloadInput } from "../../src/shared/types";
 
 const api: DesktopApi = {
+  getAppVersion: () => ipcRenderer.invoke("library:get-app-version"),
+  getManualUpdate: () => ipcRenderer.invoke("library:get-manual-update"),
+  dismissManualUpdate: () => ipcRenderer.invoke("library:dismiss-manual-update"),
+  onManualUpdate: (callback: (state: ManualUpdateNotification | null) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: ManualUpdateNotification | null) => callback(state);
+    ipcRenderer.on("library:manual-update", listener);
+    return () => ipcRenderer.removeListener("library:manual-update", listener);
+  },
   listGames: () => ipcRenderer.invoke("library:list-games"),
   refreshCatalog: () => ipcRenderer.invoke("library:refresh-catalog"),
   getAuthState: () => ipcRenderer.invoke("library:get-auth-state"),

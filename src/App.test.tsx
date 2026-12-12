@@ -44,6 +44,7 @@ beforeEach(() => {
   installed = [];
   authState = { status: "anonymous", email: null, message: null };
   api = {
+    getAppVersion: vi.fn().mockResolvedValue("0.1.0"),
     listGames: vi.fn().mockResolvedValue([game]),
     refreshCatalog: vi.fn().mockResolvedValue({
       games: [game],
@@ -65,6 +66,9 @@ beforeEach(() => {
       return authState;
     }),
     openExternal: vi.fn().mockResolvedValue(undefined),
+    getManualUpdate: vi.fn().mockResolvedValue(null),
+    dismissManualUpdate: vi.fn().mockResolvedValue(undefined),
+    onManualUpdate: vi.fn().mockReturnValue(vi.fn()),
     listDownloads: vi.fn().mockResolvedValue([]),
     listLibrary: vi.fn().mockImplementation(async () => installed),
     chooseDestination: vi.fn().mockResolvedValue("C:\\Games"),
@@ -96,6 +100,59 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("Electron game library UI", () => {
+  it("shows manual updates only on Home and dismisses them through the main process", async () => {
+    const update = { version: "v9.0.0", url: "https://github.com/proton-lgtm/library-box/releases" };
+    api.getManualUpdate = vi.fn().mockResolvedValue(update);
+    api.dismissManualUpdate = vi.fn().mockImplementation(async () => {
+      api.getManualUpdate = vi.fn().mockResolvedValue(null);
+    });
+    const user = userEvent.setup();
+    const { unmount } = render(<App />);
+    expect(await screen.findByText("Playmart v9.0.0 is available.")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Library" }));
+    expect(screen.queryByText("Playmart v9.0.0 is available.")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    await user.click(screen.getByRole("button", { name: "View release" }));
+    expect(api.openExternal).toHaveBeenCalledWith(update.url);
+    await user.click(screen.getByRole("button", { name: "Dismiss update notification" }));
+    await waitFor(() => expect(screen.queryByText("Playmart v9.0.0 is available.")).toBeNull());
+    expect(api.dismissManualUpdate).toHaveBeenCalledOnce();
+    unmount();
+    render(<App />);
+    await screen.findByRole("heading", { name: "Games" });
+    expect(screen.queryByText("Playmart v9.0.0 is available.")).toBeNull();
+  });
+
+  it("does not overwrite a live update event with an older startup snapshot", async () => {
+    let resolveSnapshot!: (value: null) => void;
+    api.getManualUpdate = vi.fn().mockImplementation(() => new Promise<null>((resolve) => { resolveSnapshot = resolve; }));
+    api.onManualUpdate = vi.fn().mockImplementation((callback) => {
+      callback({ version: "v9.0.0", url: "https://github.com/proton-lgtm/library-box/releases" });
+      return vi.fn();
+    });
+    render(<App />);
+    expect(await screen.findByText("Playmart v9.0.0 is available.")).toBeTruthy();
+    resolveSnapshot(null);
+    await waitFor(() => expect(screen.getByText("Playmart v9.0.0 is available.")).toBeTruthy());
+  });
+
+  it("shows the running app version only at the end of Home", async () => {
+    api.getAppVersion = vi.fn().mockResolvedValue("1.2.3");
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+    const version = await screen.findByLabelText("App version");
+    expect(version.textContent).toBe("v1.2.3");
+    expect(version.parentElement?.lastElementChild).toBe(version);
+    expect(container.querySelector(".page-scroll-area")?.contains(version)).toBe(true);
+    expect(container.querySelector(".page-scroll-area .topbar")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Library" }));
+    expect(screen.queryByLabelText("App version")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    expect(await screen.findByLabelText("App version")).toBeTruthy();
+    await user.click(container.querySelector(".game-card") as HTMLButtonElement);
+    expect(screen.queryByLabelText("App version")).toBeNull();
+  });
+
   it("shows imported games and opens their detail page", async () => {
     const user = userEvent.setup();
     const { container } = render(<App />);
@@ -103,6 +160,31 @@ describe("Electron game library UI", () => {
     await user.click(container.querySelector(".game-card") as HTMLButtonElement);
     expect(await screen.findByRole("heading", { name: "Sample Game" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
+  });
+
+  it("updates an installed game to the latest version in its existing folder", async () => {
+    const artifact = { file_ext: "zip", provider_slug: "host", provider_name: "Host", download_url: "https://downloads.example/new.zip" };
+    const versioned: Game = {
+      ...game, versions: ["2.0", "1.0"],
+      versionDetails: [
+        { version: "2.0", description: "Latest", detailsLastUpdated: null, downloadLinks: { win: [artifact] }, mods: [] },
+        { version: "1.0", description: "Previous", detailsLastUpdated: null, downloadLinks: {}, mods: [] },
+      ],
+    };
+    installed = [{ ...versioned, installDir: "C:\\Games\\Sample Game", gameRoot: "C:\\Games\\Sample Game", appliedModIds: [], running: false, installedVersion: "1.0" }];
+    api.listGames = vi.fn().mockResolvedValue([versioned]);
+    api.refreshCatalog = vi.fn().mockResolvedValue({ games: [versioned], stale: false, lastSyncedAt: null, error: null });
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+    await screen.findByRole("heading", { name: "Games" });
+    await user.click(container.querySelector(".game-card") as HTMLButtonElement);
+    await user.selectOptions(await screen.findByLabelText("Version"), "1.0");
+    await user.click(screen.getByRole("button", { name: "Update to 2.0" }));
+    await user.click(screen.getByRole("button", { name: "Start update" }));
+    await waitFor(() => expect(api.startDownload).toHaveBeenCalledWith(expect.objectContaining({
+      gameId: 1, destination: "C:\\Games\\Sample Game", version: "2.0", operatingSystem: "win",
+      isUpdate: true, url: artifact.download_url,
+    })));
   });
 
   it("upgrades the anonymous account using the entered email and password", async () => {
@@ -466,8 +548,27 @@ describe("Electron game library UI", () => {
     expect(onCancelMod).toHaveBeenCalledWith("mod:1:0");
 
     rerender(<DownloadsPage downloads={[{ ...failed, status: "completed", error: null }]} onPause={vi.fn()} onResume={vi.fn()} onCancel={vi.fn()} />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Expand mods for Sample Game" })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Collapse mods for Sample Game" })).toBeTruthy());
+    expect(screen.getByText("Community Patch")).toBeTruthy();
+    expect(screen.getByText("Mod applied successfully")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Collapse mods for Sample Game" }));
+    rerender(<DownloadsPage downloads={[{ ...failed, status: "completed", error: null }]} onPause={vi.fn()} onResume={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.queryByText("Community Patch")).toBeNull();
+  });
+
+  it("opens completed library mod jobs when entering Downloads after application finishes", async () => {
+    const completedMod: DownloadQueueItem = {
+      id: "mod:1:0", kind: "mod", gameId: 1, gameName: "Sample Game", thumbnail: "",
+      modId: 0, modName: "Applied Patch", status: "completed", bytesDownloaded: 100, totalBytes: 100,
+      error: null, installDir: "C:\\Games\\Sample Game", phase: null, detail: null, phaseDetail: null,
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<DownloadsPage downloads={[completedMod]} onPause={vi.fn()} onResume={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.getByText("Applied Patch")).toBeTruthy();
+    expect(screen.getByText("Mod applied successfully")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Collapse mods for Sample Game" }));
+    rerender(<DownloadsPage downloads={[{ ...completedMod }]} onPause={vi.fn()} onResume={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.queryByText("Applied Patch")).toBeNull();
   });
 
   it("shows separate extraction and mod-application progress", () => {

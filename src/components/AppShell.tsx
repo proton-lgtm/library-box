@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import {
-  Download,
   House,
   Minus,
   PanelsTopLeft,
@@ -11,7 +10,8 @@ import {
   Copy,
   ChevronDown,
 } from "lucide-react";
-import type { AuthState } from "../shared/types";
+import type { AuthState, DownloadQueueItem } from "../shared/types";
+import { SidebarDownloads } from "./SidebarDownloads";
 
 export type Page = "home" | "downloads" | "library";
 
@@ -21,6 +21,7 @@ interface AppShellProps {
   showSearch: boolean;
   authState: AuthState;
   maximized: boolean;
+  downloads: DownloadQueueItem[];
   children: ReactNode;
   onNavigate: (page: Page) => void;
   onSearch: (value: string) => void;
@@ -32,7 +33,6 @@ interface AppShellProps {
 
 const navigation: Array<{ page: Page; label: string; icon: typeof House }> = [
   { page: "home", label: "Home", icon: House },
-  { page: "downloads", label: "Downloads", icon: Download },
   { page: "library", label: "Library", icon: PanelsTopLeft },
 ];
 
@@ -42,6 +42,7 @@ export function AppShell({
   showSearch,
   authState,
   maximized,
+  downloads,
   children,
   onNavigate,
   onSearch,
@@ -77,6 +78,7 @@ export function AppShell({
             </button>
           ))}
         </nav>
+        <SidebarDownloads downloads={downloads} active={page === "downloads"} onClick={() => onNavigate("downloads")} />
       </aside>
 
       <main className="main-area">
@@ -101,7 +103,7 @@ export function AppShell({
             <ChevronDown size={16} />
           </button>
         </header>
-        {children}
+        <div className="page-scroll-area">{children}</div>
       </main>
     </div>
   );

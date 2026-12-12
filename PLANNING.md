@@ -27,27 +27,26 @@ One row per game:
 - `id`: generated UUID primary key. This is the stable catalog identity.
 - `name`: required, unique, non-empty title.
 - `thumbnail_url`: HTTPS URL or empty string.
-- `size_bytes`: optional non-negative byte count.
+- `thread_id`: optional scraped thread identifier.
+- `versions`: text array ordered newest-first; writers keep it synchronized with detail rows.
 - `last_updated`: optional content-update timestamp.
 - `tags`: text array, default empty.
 - `created_at`, `updated_at`: row-maintenance timestamps. `updated_at` is maintained by a trigger and is distinct from the content's `last_updated`.
 
 ### `public.game_details`
 
-One optional one-to-one detail row, linked by `game_id` to `games.id`:
+One optional row per game/version, keyed by `(game_id, version)`:
 
-- `description`, `release_date`, `last_updated`, `version`.
-- `developer_links`: JSON object keyed by provider, such as `website` or `patreon`.
-- `operating_systems`: text array.
-- `download_links`: JSON object keyed by download provider.
-- `mod_links`: JSON array of mods. Each mod stores its name, provider links, and the `steps_to_apply` structure used by the existing installer.
+- `description`, `last_updated`, `version`.
+- `download_links`: OS-keyed JSON arrays of artifacts, each with `file_ext`, `provider_slug`, `provider_name`, `download_url`, and optional `size_bytes`.
+- `mod_links`: JSON array of mods, including their provider links and `steps_to_apply`.
 - `created_at`, `updated_at`: row-maintenance timestamps.
 
-Deleting a game cascades to its detail row. Table checks enforce expected JSON object/array shapes, non-negative size, and HTTPS thumbnail URLs. The app validates catalog responses and HTTPS links before using them.
+`public.tags` stores the seeded numeric `tag_id` and `tag_label`; existing game tags remain text arrays. Deleting a game cascades to its detail rows. Checks enforce download-link shape, non-negative artifact size, and HTTPS thumbnail URLs. The app validates catalog responses and HTTPS links before using them. See the [catalog migration guide](./supabase/README.md) for legacy data handling and rollout.
 
 ## 3. Database access control
 
-Both tables have Row Level Security enabled:
+All three catalog tables have Row Level Security enabled:
 
 - `authenticated` can `SELECT` catalog rows.
 - `anon` has no table privileges or read policy.
@@ -55,7 +54,7 @@ Both tables have Row Level Security enabled:
 
 An anonymous Supabase Auth user is still an authenticated Postgres-role user: its JWT carries the `authenticated` role and an `is_anonymous` claim. The app first creates or restores that Auth session, then queries the tables using the Supabase client, which attaches the JWT. If authentication fails, no catalog query is made; cached games may still be displayed as stale/offline.
 
-Apply migrations in timestamp order. `20261105000000_catalog.sql` creates the schema; `20261105143500_authenticated_catalog_access.sql` tightens existing table access for projects that applied the earlier catalog migration. The base migration also reflects the tightened policy for fresh projects.
+Apply migrations in timestamp order. `20261105000000_catalog.sql` creates the original schema; `20261105143500_authenticated_catalog_access.sql` tightens catalog access. `20261212220219_versioned_catalog.sql` converts it to the versioned schema and seeds tags. Coordinate the incompatible schema/client rollout as described in the [catalog migration guide](./supabase/README.md).
 
 ## 4. Authentication lifecycle
 
@@ -98,7 +97,7 @@ The runtime no longer seeds the desktop app from `py_box/games.json`. The Python
 - The profile control reflects anonymous, signed-in, or unavailable auth state.
 - Profile supports account creation/upgrade, existing-account sign-in, and sign-out.
 - Home cards can show tags.
-- Game detail pages can show description, size, version, content/release dates, supported operating systems, tags, developer links, download providers, and available mods.
+- Game detail pages can show descriptions, versions, content-update dates, supported operating systems, tags, download providers, artifact sizes when known, and available mods.
 - Existing download destination selection, auto-run, mod selection, archive retention/reuse, downloads controls, and local launch/stop/delete behavior remain local and unchanged by catalog synchronization.
 
 ## 8. Configuration and operations

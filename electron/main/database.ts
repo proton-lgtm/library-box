@@ -1,10 +1,13 @@
 import Database from "better-sqlite3";
 import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
-import type { DownloadPhase, DownloadStatus, Game, GameDownloadRecord, GameMod, InstalledGame } from "../../src/shared/types";
+import type { DownloadPhase, DownloadStatus, Game, GameDownloadRecord, GameMod, GameVersionDetails, InstalledGame } from "../../src/shared/types";
 
 export interface CatalogEntry {
   id: string;
+  threadId?: string | null;
+  versions?: string[];
+  versionDetails?: GameVersionDetails[];
   name: string;
   thumbnail: string;
   sizeBytes: number | null;
@@ -23,6 +26,10 @@ export interface CatalogEntry {
 interface GameDatabaseRow {
   id: number;
   supabase_id: string | null;
+  thread_id: string | null;
+  versions: string;
+  version_details: string;
+  installedVersion?: string | null;
   name: string;
   thumbnail: string;
   size_bytes: number | null;
@@ -117,6 +124,9 @@ export class LibraryDatabase {
     if (!downloadColumns.some((column) => column.name === "applied_mods")) {
       this.db.exec("ALTER TABLE downloads ADD COLUMN applied_mods TEXT NOT NULL DEFAULT '[]'");
     }
+    if (!downloadColumns.some((column) => column.name === "installed_version")) {
+      this.db.exec("ALTER TABLE downloads ADD COLUMN installed_version TEXT");
+    }
   }
 
   private addMissingGameColumns(): void {
@@ -124,6 +134,9 @@ export class LibraryDatabase {
     const existing = new Set(columns.map((column) => column.name));
     const additions: Record<string, string> = {
       supabase_id: "TEXT",
+      thread_id: "TEXT",
+      versions: "TEXT NOT NULL DEFAULT '[]'",
+      version_details: "TEXT NOT NULL DEFAULT '[]'",
       size_bytes: "INTEGER",
       last_updated: "TEXT",
       tags: "TEXT NOT NULL DEFAULT '[]'",
@@ -194,18 +207,19 @@ export class LibraryDatabase {
     `);
     const insert = this.db.prepare(`
       INSERT INTO games (
-        supabase_id, name, thumbnail, size_bytes, last_updated, tags,
+        supabase_id, thread_id, versions, version_details, name, thumbnail, size_bytes, last_updated, tags,
         description, release_date, details_last_updated, developer_links,
         version, operating_systems, download_links, mods, catalog_available
       ) VALUES (
-        @id, @name, @thumbnail, @sizeBytes, @lastUpdated, @tags,
+        @id, @threadId, @versions, @versionDetails, @name, @thumbnail, @sizeBytes, @lastUpdated, @tags,
         @description, @releaseDate, @detailsLastUpdated, @developerLinks,
         @version, @operatingSystems, @downloadLinks, @mods, 1
       )
     `);
     const update = this.db.prepare(`
       UPDATE games SET
-        supabase_id=@id, name=@name, thumbnail=@thumbnail, size_bytes=@sizeBytes,
+        supabase_id=@id, thread_id=@threadId, versions=@versions, version_details=@versionDetails,
+        name=@name, thumbnail=@thumbnail, size_bytes=@sizeBytes,
         last_updated=@lastUpdated, tags=@tags, description=@description,
         release_date=@releaseDate, details_last_updated=@detailsLastUpdated,
         developer_links=@developerLinks, version=@version,
@@ -233,6 +247,9 @@ export class LibraryDatabase {
         }
         const values = {
           ...game,
+          threadId: game.threadId ?? null,
+          versions: JSON.stringify(game.versions ?? []),
+          versionDetails: JSON.stringify(game.versionDetails ?? []),
           tags: JSON.stringify(game.tags),
           developerLinks: JSON.stringify(game.developerLinks),
           operatingSystems: JSON.stringify(game.operatingSystems),
@@ -260,7 +277,7 @@ export class LibraryDatabase {
   listGames(protectedIds: ReadonlySet<number> = new Set()): Game[] {
     this.reconcileMissingInstallations(protectedIds);
     return this.db.prepare(`
-      SELECT g.*, d.install_dir AS installDir
+      SELECT g.*, d.install_dir AS installDir, d.installed_version AS installedVersion
       FROM games g LEFT JOIN downloads d
         ON d.game_id=g.id AND d.status='installed'
       WHERE g.catalog_available=1
@@ -289,7 +306,7 @@ export class LibraryDatabase {
   listLibrary(runningIds: ReadonlySet<number> = new Set(), activeIds: ReadonlySet<number> = new Set()): InstalledGame[] {
     this.reconcileMissingInstallations(new Set([...runningIds, ...activeIds]));
     const installed = this.db.prepare(`
-      SELECT g.*, d.install_dir AS installDir,
+      SELECT g.*, d.install_dir AS installDir, d.installed_version AS installedVersion,
         d.game_root AS gameRoot, d.applied_mods AS appliedMods
       FROM downloads d JOIN games g ON g.id=d.game_id
       WHERE d.status='installed'
@@ -297,13 +314,20 @@ export class LibraryDatabase {
     `).all() as GameDatabaseRow[];
     return installed
       .filter((game): game is typeof game & { installDir: string } => game.installDir !== null)
-      .map((game) => ({
-        ...mapGameRow(game),
-        installDir: game.installDir as string,
-        gameRoot: game.gameRoot ?? game.installDir as string,
-        appliedModIds: JSON.parse(game.appliedMods ?? "[]") as number[],
-        running: runningIds.has(game.id),
-      }));
+      .map((game) => {
+        const mapped = mapGameRow(game);
+        const installedMods = game.installedVersion && mapped.versionDetails
+          ? mapped.versionDetails.find((detail) => detail.version === game.installedVersion)?.mods ?? []
+          : mapped.mods;
+        return {
+          ...mapped,
+          mods: installedMods,
+          installDir: game.installDir as string,
+          gameRoot: game.gameRoot ?? game.installDir as string,
+          appliedModIds: JSON.parse(game.appliedMods ?? "[]") as number[],
+          running: runningIds.has(game.id),
+        };
+      });
   }
 
   removeInstalledGame(gameId: number): void {
@@ -362,6 +386,7 @@ export class LibraryDatabase {
         d.total_bytes AS totalBytes, d.error, d.install_dir AS installDir,
         d.phase, d.phase_detail AS phaseDetail, d.extraction_progress AS extractionProgress,
         d.archive_path AS archivePath, d.url, d.run_after AS runAfter,
+        d.installed_version AS installedVersion,
         d.selected_mods AS selectedMods, d.game_root AS gameRoot,
         d.applied_mods AS appliedMods
       FROM downloads d JOIN games g ON g.id=d.game_id
@@ -397,6 +422,7 @@ export class LibraryDatabase {
     runAfter: boolean;
     selectedModIds?: number[];
     appliedModIds?: number[];
+    installedVersion?: string | null;
     bytesDownloaded?: number;
     totalBytes?: number | null;
     error?: string | null;
@@ -406,8 +432,8 @@ export class LibraryDatabase {
   }): void {
     this.db.prepare(`
       INSERT INTO downloads
-        (game_id,url,status,bytes_downloaded,total_bytes,phase,phase_detail,extraction_progress,archive_path,install_dir,game_root,run_after,selected_mods,applied_mods,error,updated_at)
-      VALUES (@gameId,@url,@status,@bytesDownloaded,@totalBytes,@phase,@phaseDetail,@extractionProgress,@archivePath,@installDir,@gameRoot,@runAfter,@selectedMods,@appliedMods,@error,CURRENT_TIMESTAMP)
+        (game_id,url,status,bytes_downloaded,total_bytes,phase,phase_detail,extraction_progress,archive_path,install_dir,game_root,run_after,selected_mods,applied_mods,installed_version,error,updated_at)
+      VALUES (@gameId,@url,@status,@bytesDownloaded,@totalBytes,@phase,@phaseDetail,@extractionProgress,@archivePath,@installDir,@gameRoot,@runAfter,@selectedMods,@appliedMods,@installedVersion,@error,CURRENT_TIMESTAMP)
       ON CONFLICT(game_id) DO UPDATE SET
         url=excluded.url,
         status=excluded.status,
@@ -422,6 +448,7 @@ export class LibraryDatabase {
         run_after=excluded.run_after,
         selected_mods=excluded.selected_mods,
         applied_mods=excluded.applied_mods,
+        installed_version=excluded.installed_version,
         error=excluded.error,
         updated_at=CURRENT_TIMESTAMP
     `).run({
@@ -435,6 +462,7 @@ export class LibraryDatabase {
       runAfter: download.runAfter ? 1 : 0,
       selectedMods: JSON.stringify(download.selectedModIds ?? []),
       appliedMods: JSON.stringify(download.appliedModIds ?? []),
+      installedVersion: download.installedVersion ?? null,
       error: download.error ?? null,
     });
   }
@@ -515,6 +543,12 @@ function mapGameRow(row: GameDatabaseRow): Game {
   return {
     id: row.id,
     supabaseId: row.supabase_id,
+    threadId: row.thread_id,
+    versions: JSON.parse(row.versions) as string[],
+    versionDetails: row.version_details === "[]" && row.versions === "[]"
+      ? undefined
+      : JSON.parse(row.version_details) as GameVersionDetails[],
+    installedVersion: row.installedVersion ?? null,
     name: row.name,
     thumbnail: row.thumbnail,
     sizeBytes: row.size_bytes,
