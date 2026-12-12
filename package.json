@@ -1,7 +1,7 @@
 {
   "name": "playmart",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Playmart ? a local-first cross-platform desktop game library.",
   "type": "module",
   "main": "./out/main/index.cjs",
